@@ -1,0 +1,1 @@
+Unselected upper layer must remain draft after the selected layers merge.
