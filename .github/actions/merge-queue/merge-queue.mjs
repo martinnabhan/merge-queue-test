@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
 const fields = `
-  id number state isDraft isCrossRepository baseRefName headRefOid
+  id number state isDraft isCrossRepository baseRefName headRefName headRefOid
   baseRef { target { oid } }
   autoMergeRequest { enabledAt pullRequest { number } }
   stackAutoMergeRequest: autoMergeRequest(includeStack: true) { enabledAt pullRequest { number } }
@@ -41,7 +42,7 @@ const readRequiredChecks = async (graphql, pr) => {
 
   if (
     checks.some((check) =>
-      ['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'].includes(
+      ['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'STALE'].includes(
         check.conclusion ?? check.state,
       ),
     )
@@ -166,7 +167,10 @@ const snapshot = (item) =>
 const requestRebase = async (graphql, rebaseStack, item) => {
   if (item.stack) {
     // 1件ずつpushすると履歴が直線でなくなりauto-mergeが解除されるため一括更新する
-    await rebaseStack(item.stack.number);
+    await rebaseStack(
+      item.stack.number,
+      item.branches.filter((pr) => pr.state === 'OPEN'),
+    );
     return;
   }
   await graphql(
@@ -181,9 +185,45 @@ const requestRebase = async (graphql, rebaseStack, item) => {
   );
 };
 
-const runMergeQueue = async ({ graphql, rest, rebaseStack, owner, repo, dryRun, log = console.info }) => {
+const runMergeQueue = async ({
+  graphql,
+  rest,
+  rebaseStack,
+  owner,
+  repo,
+  dryRun,
+  log = console.info,
+  sleep = delay,
+}) => {
+  const readCurrent = async (number) => {
+    // UNKNOWNの計算完了ではイベントが発生しないため短時間だけ再取得する
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const { repository } = await graphql(
+        `
+          query Current($owner: String!, $repo: String!, $number: Int!) {
+            repository(owner: $owner, name: $repo) { pullRequest(number: $number) { ${fields} } }
+          }
+        `,
+        { owner, repo, number },
+      );
+      const item = await readItem({ graphql, rest, owner, repo }, withAutoMergeRequest(repository.pullRequest));
+      if (decide(item) !== 'wait' || !item.members.some((pr) => pr.state === 'OPEN' && pr.mergeable === 'UNKNOWN'))
+        return item;
+      if (attempt === 3)
+        throw new Error(`#${number}: マージ可否の計算が完了しないため次の定期実行か手動実行で再判定してください`);
+      await sleep(2000);
+    }
+  };
+
   const requests = await readQueue({ graphql, owner, repo });
-  const queue = await Promise.all(requests.map((pr) => readItem({ graphql, rest, owner, repo }, pr)));
+  const queue = await Promise.all(
+    requests.map(async (pr) => {
+      const item = await readItem({ graphql, rest, owner, repo }, pr);
+      return decide(item) === 'wait' && item.members.some((member) => member.mergeable === 'UNKNOWN')
+        ? readCurrent(pr.number)
+        : item;
+    }),
+  );
 
   // 先に更新したPRのCI中に別のPRが承認されても並列でrebaseしない
   const active = queue.find((pr) => decide(pr) === 'wait');
@@ -191,18 +231,6 @@ const runMergeQueue = async ({ graphql, rest, rebaseStack, owner, repo, dryRun, 
     log(`#${active.pr.number}: CIまたはGitHubのauto-mergeを待機`);
     return;
   }
-
-  const readCurrent = async (number) => {
-    const { repository } = await graphql(
-      `
-        query Current($owner: String!, $repo: String!, $number: Int!) {
-          repository(owner: $owner, name: $repo) { pullRequest(number: $number) { ${fields} } }
-        }
-      `,
-      { owner, repo, number },
-    );
-    return readItem({ graphql, rest, owner, repo }, withAutoMergeRequest(repository.pullRequest));
-  };
 
   for (const candidate of queue.filter((pr) => decide(pr) === 'rebase')) {
     const current = await readCurrent(candidate.pr.number);
@@ -245,9 +273,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     owner,
     repo,
     dryRun: process.env.MERGE_QUEUE_DRY_RUN === 'true',
-    rebaseStack: (number) => {
+    rebaseStack: (number, branches) => {
       execFileSync('gh', ['stack', 'checkout', String(number)], { stdio: 'inherit' });
       execFileSync('gh', ['stack', 'sync'], { stdio: 'inherit' });
+      // gh stack syncはpush失敗でも正常終了するため全branchの反映を確認する
+      for (const { headRefName } of branches) {
+        const local = execFileSync('git', ['rev-parse', `refs/heads/${headRefName}`], { encoding: 'utf8' }).trim();
+        const remote = execFileSync('git', ['ls-remote', '--exit-code', 'origin', `refs/heads/${headRefName}`], {
+          encoding: 'utf8',
+        }).split(/\s/)[0];
+        if (local !== remote) throw new Error(`${headRefName}: rebaseしたcommitがリモートへ反映されていません`);
+      }
     },
     rest: async (method, path, body) => {
       const response = await fetch(`https://api.github.com/${path}`, {

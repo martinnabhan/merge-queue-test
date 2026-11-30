@@ -1,15 +1,7 @@
 on:
   pull_request_target:
     # スタックの途中のPRでもauto-mergeの有効化と解除を受け取るためbaseで絞らない
-    types:
-      [
-        auto_merge_enabled,
-        auto_merge_disabled,
-        closed,
-        converted_to_draft,
-        edited,
-        synchronize,
-      ]
+    types: [auto_merge_enabled, auto_merge_disabled, closed, converted_to_draft, edited, synchronize]
   pull_request_review:
     types: [submitted, dismissed]
   push:
@@ -23,6 +15,9 @@ on:
   status:
   check_run:
     types: [completed]
+  # UNKNOWNの再取得後も計算中だった場合やイベントが届かなかった場合に再判定する
+  schedule:
+    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       dry-run:
@@ -35,7 +30,8 @@ permissions:
 
 jobs:
   queue:
-    uses: $/.github/workflows/merge-queue-reusable.yml
+    # reviewのmerge refや未マージのstackの親からApp tokenを使うコードを読み込まない
+    uses: martinnabhan/merge-queue-test/.github/workflows/merge-queue-reusable.yml@develop
     with:
       dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}
     secrets:
