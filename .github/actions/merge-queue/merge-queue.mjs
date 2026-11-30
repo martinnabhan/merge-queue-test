@@ -1,0 +1,229 @@
+import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+
+const fields = `
+  id number state isDraft isCrossRepository baseRefName headRefOid
+  baseRef { target { oid } }
+  autoMergeRequest(includeStack: true) { enabledAt pullRequest { number } }
+  stack { id number baseRefName }
+  mergeable mergeStateStatus reviewDecision
+  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+`;
+
+const decide = (item) => {
+  const selected = item.members.filter((pr) => pr.state !== 'MERGED');
+  if (
+    !selected.length ||
+    (item.stack?.baseRefName ?? item.pr.baseRefName) !== 'develop' ||
+    selected.some(
+      (pr) =>
+        pr.state !== 'OPEN' ||
+        pr.isDraft ||
+        pr.isCrossRepository ||
+        !pr.autoMergeRequest ||
+        pr.autoMergeRequest.pullRequest.number !== item.pr.number ||
+        // 必須レビューがない場合のreviewDecisionはnullなので、未承認と変更要求だけを除外する
+        ['REVIEW_REQUIRED', 'CHANGES_REQUESTED'].includes(pr.reviewDecision) ||
+        pr.mergeable === 'CONFLICTING' ||
+        ['FAILURE', 'ERROR'].includes(pr.commits.nodes[0].commit.statusCheckRollup?.state),
+    ) ||
+    item.branches.some((pr) => pr.state === 'OPEN' && pr.mergeable === 'CONFLICTING')
+  )
+    return 'skip';
+
+  if (selected.some((pr) => pr.mergeable === 'UNKNOWN')) return 'wait';
+  // 古いbaseのCIを待ってもスタックの履歴は揃わないためrebaseを先に行う
+  if (item.stack) return item.needsRebase ? 'rebase' : 'wait';
+  if (!selected.some((pr) => pr.mergeStateStatus === 'BEHIND')) return 'wait';
+  return selected.every((pr) => pr.commits.nodes[0].commit.statusCheckRollup?.state === 'SUCCESS') ? 'rebase' : 'skip';
+};
+
+const readItem = async ({ graphql, rest, owner, repo }, pr) => {
+  if (!pr.stack) return { pr, members: [pr], branches: [pr] };
+  const stack = await rest('GET', `repos/${owner}/${repo}/stacks/${pr.stack.number}`);
+  const { nodes } = await graphql(
+    `query Stack($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequest { ${fields} } } }`,
+    { ids: stack.pull_requests.map((member) => member.node_id) },
+  );
+  const target = nodes.findIndex((member) => member.number === pr.autoMergeRequest?.pullRequest.number);
+  const item = {
+    pr,
+    stack: { ...pr.stack, baseRefName: stack.base.ref },
+    members: nodes.slice(0, target + 1),
+    branches: nodes,
+  };
+  if (item.stack.baseRefName === 'develop') {
+    // スタックではmergeStateStatusがBLOCKEDでも親のcommitを含まない場合があるため履歴を比較する
+    const comparisons = await Promise.all(
+      nodes
+        .filter((member) => member.state === 'OPEN')
+        // baseRefOidはPR作成時の値が残るためbaseRef.target.oidで現在の親commitを比較する
+        .map((member) =>
+          rest('GET', `repos/${owner}/${repo}/compare/${member.baseRef.target.oid}...${member.headRefOid}?per_page=1`),
+        ),
+    );
+    item.needsRebase = comparisons.some((comparison) => comparison.behind_by > 0);
+  }
+  return item;
+};
+
+const readQueue = async ({ graphql, owner, repo }) => {
+  const queue = [];
+  let cursor;
+  // 古いDraftが多くてもauto-merge対象を取りこぼさないよう全ページを読む
+  do {
+    const { repository } = await graphql(
+      `
+      query Queue($owner: String!, $repo: String!, $cursor: String) {
+        repository(owner: $owner, name: $repo) {
+          pullRequests(first: 100, after: $cursor, states: OPEN) {
+            nodes { ${fields} }
+            pageInfo { hasNextPage endCursor }
+          }
+        }
+      }
+    `,
+      { owner, repo, cursor },
+    );
+    // スタックの子PRにも同じrequestが返るため、選択範囲の先頭ではなくrequest元だけを登録する
+    queue.push(
+      ...repository.pullRequests.nodes.filter(
+        (pr) => pr.autoMergeRequest && pr.autoMergeRequest.pullRequest.number === pr.number,
+      ),
+    );
+    cursor = repository.pullRequests.pageInfo.hasNextPage ? repository.pullRequests.pageInfo.endCursor : undefined;
+  } while (cursor);
+
+  queue.sort(
+    (a, b) =>
+      Date.parse(a.autoMergeRequest.enabledAt) - Date.parse(b.autoMergeRequest.enabledAt) || a.number - b.number,
+  );
+  return queue;
+};
+
+const snapshot = (item) =>
+  JSON.stringify([
+    item.stack?.id,
+    item.stack?.baseRefName,
+    item.branches.map((pr) => [
+      pr.number,
+      pr.headRefOid,
+      pr.baseRefName,
+      pr.autoMergeRequest?.enabledAt,
+      pr.autoMergeRequest?.pullRequest.number,
+    ]),
+  ]);
+
+const requestRebase = async (graphql, rebaseStack, item) => {
+  if (item.stack) {
+    // 1件ずつpushすると履歴が直線でなくなりauto-mergeが解除されるため一括更新する
+    await rebaseStack(item.stack.number);
+    return;
+  }
+  await graphql(
+    `
+      mutation Rebase($id: ID!, $head: GitObjectID!) {
+        updatePullRequestBranch(input: { pullRequestId: $id, expectedHeadOid: $head, updateMethod: REBASE }) {
+          pullRequest { headRefOid }
+        }
+      }
+    `,
+    { id: item.pr.id, head: item.pr.headRefOid },
+  );
+};
+
+const runMergeQueue = async ({ graphql, rest, rebaseStack, owner, repo, dryRun, log = console.info }) => {
+  const requests = await readQueue({ graphql, owner, repo });
+  const queue = await Promise.all(requests.map((pr) => readItem({ graphql, rest, owner, repo }, pr)));
+
+  // 先に更新したPRのCI中に別のPRが承認されても並列でrebaseしない
+  const active = queue.find((pr) => decide(pr) === 'wait');
+  if (active) {
+    log(`#${active.pr.number}: CIまたはGitHubのauto-mergeを待機`);
+    return;
+  }
+
+  const readCurrent = async (number) => {
+    const { repository } = await graphql(
+      `
+        query Current($owner: String!, $repo: String!, $number: Int!) {
+          repository(owner: $owner, name: $repo) { pullRequest(number: $number) { ${fields} } }
+        }
+      `,
+      { owner, repo, number },
+    );
+    return readItem({ graphql, rest, owner, repo }, repository.pullRequest);
+  };
+
+  for (const candidate of queue.filter((pr) => decide(pr) === 'rebase')) {
+    const current = await readCurrent(candidate.pr.number);
+    // pushやauto-mergeの再設定があったら次のイベントで処理順から判定し直す
+    if (snapshot(current) !== snapshot(candidate)) {
+      log(`#${candidate.pr.number}: 状態が変わったため再判定を待機`);
+      return;
+    }
+    switch (decide(current)) {
+      case 'skip':
+        continue;
+      case 'wait':
+        return;
+    }
+    if (dryRun) {
+      log(`#${current.pr.number}: rebase対象（dry-run）`);
+      return;
+    }
+
+    try {
+      await requestRebase(graphql, rebaseStack, current);
+      log(`#${current.pr.number}: rebaseを依頼`);
+      return;
+    } catch (error) {
+      // 判定後にコンフリクトしたPRだけを飛ばし、権限やAPIの障害は隠さない
+      const latest = await readCurrent(candidate.pr.number);
+      if (latest.branches.some((pr) => pr.mergeable === 'CONFLICTING')) {
+        log(`#${current.pr.number}: コンフリクトのためスキップ`);
+        continue;
+      }
+      throw error;
+    }
+  }
+  log('rebase対象なし');
+};
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [owner, repo] = process.env.GITHUB_REPOSITORY.split('/');
+  await runMergeQueue({
+    owner,
+    repo,
+    dryRun: process.env.MERGE_QUEUE_DRY_RUN === 'true',
+    rebaseStack: (number) => {
+      execFileSync('gh', ['stack', 'checkout', String(number)], { stdio: 'inherit' });
+      execFileSync('gh', ['stack', 'sync'], { stdio: 'inherit' });
+    },
+    rest: async (method, path, body) => {
+      const response = await fetch(`https://api.github.com/${path}`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${process.env.GH_TOKEN}`,
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2026-03-10',
+          'Content-Type': 'application/json',
+        },
+        body: body && JSON.stringify(body),
+      });
+      const result = await response.json();
+      if (!response.ok)
+        throw Object.assign(new Error(`${method} ${path}: ${result.message}`), { status: response.status });
+      return result;
+    },
+    graphql: (query, variables) =>
+      JSON.parse(
+        execFileSync('gh', ['api', 'graphql', '--input', '-'], {
+          input: JSON.stringify({ query, variables }),
+          encoding: 'utf8',
+        }),
+      ).data,
+  });
+}
+
+export { runMergeQueue };
