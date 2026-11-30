@@ -14,3 +14,5 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: test -f README.md
+      # auto-mergeの設定と一括更新をCI完了前に観測できる時間を確保するため
+      - run: sleep 45
