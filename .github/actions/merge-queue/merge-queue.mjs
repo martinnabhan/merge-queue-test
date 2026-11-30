@@ -4,11 +4,15 @@ import { pathToFileURL } from 'node:url';
 const fields = `
   id number state isDraft isCrossRepository baseRefName headRefOid
   baseRef { target { oid } }
-  autoMergeRequest(includeStack: true) { enabledAt pullRequest { number } }
+  autoMergeRequest { enabledAt pullRequest { number } }
+  stackAutoMergeRequest: autoMergeRequest(includeStack: true) { enabledAt pullRequest { number } }
   stack { id number baseRefName }
   mergeable mergeStateStatus reviewDecision
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
 `;
+
+// includeStack:trueでは通常のPRのrequestが返らないため両方の取得結果をまとめる
+const withAutoMergeRequest = (pr) => ({ ...pr, autoMergeRequest: pr.stackAutoMergeRequest ?? pr.autoMergeRequest });
 
 const decide = (item) => {
   const selected = item.members.filter((pr) => pr.state !== 'MERGED');
@@ -41,10 +45,11 @@ const decide = (item) => {
 const readItem = async ({ graphql, rest, owner, repo }, pr) => {
   if (!pr.stack) return { pr, members: [pr], branches: [pr] };
   const stack = await rest('GET', `repos/${owner}/${repo}/stacks/${pr.stack.number}`);
-  const { nodes } = await graphql(
+  const response = await graphql(
     `query Stack($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequest { ${fields} } } }`,
     { ids: stack.pull_requests.map((member) => member.node_id) },
   );
+  const nodes = response.nodes.map(withAutoMergeRequest);
   const target = nodes.findIndex((member) => member.number === pr.autoMergeRequest?.pullRequest.number);
   const item = {
     pr,
@@ -87,9 +92,9 @@ const readQueue = async ({ graphql, owner, repo }) => {
     );
     // スタックの子PRにも同じrequestが返るため、選択範囲の先頭ではなくrequest元だけを登録する
     queue.push(
-      ...repository.pullRequests.nodes.filter(
-        (pr) => pr.autoMergeRequest && pr.autoMergeRequest.pullRequest.number === pr.number,
-      ),
+      ...repository.pullRequests.nodes
+        .map(withAutoMergeRequest)
+        .filter((pr) => pr.autoMergeRequest && pr.autoMergeRequest.pullRequest.number === pr.number),
     );
     cursor = repository.pullRequests.pageInfo.hasNextPage ? repository.pullRequests.pageInfo.endCursor : undefined;
   } while (cursor);
@@ -152,7 +157,7 @@ const runMergeQueue = async ({ graphql, rest, rebaseStack, owner, repo, dryRun, 
       `,
       { owner, repo, number },
     );
-    return readItem({ graphql, rest, owner, repo }, repository.pullRequest);
+    return readItem({ graphql, rest, owner, repo }, withAutoMergeRequest(repository.pullRequest));
   };
 
   for (const candidate of queue.filter((pr) => decide(pr) === 'rebase')) {
