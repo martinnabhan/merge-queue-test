@@ -8,11 +8,50 @@ const fields = `
   stackAutoMergeRequest: autoMergeRequest(includeStack: true) { enabledAt pullRequest { number } }
   stack { id number baseRefName }
   mergeable mergeStateStatus reviewDecision
-  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
 `;
 
 // includeStack:trueでは通常のPRのrequestが返らないため両方の取得結果をまとめる
 const withAutoMergeRequest = (pr) => ({ ...pr, autoMergeRequest: pr.stackAutoMergeRequest ?? pr.autoMergeRequest });
+
+const readRequiredChecks = async (graphql, pr) => {
+  const checks = [];
+  let cursor;
+  // queue自身のキャンセルや実行中の状態で待機し続けないよう必須チェックだけを判定する
+  do {
+    const { node } = await graphql(
+      `query RequiredChecks($id: ID!, $cursor: String) {
+        node(id: $id) { ... on PullRequest {
+          commits(last: 1) { nodes { commit { statusCheckRollup {
+            contexts(first: 100, after: $cursor) {
+              nodes {
+                ... on CheckRun { isRequired(pullRequestId: $id) conclusion }
+                ... on StatusContext { isRequired(pullRequestId: $id) state }
+              }
+              pageInfo { hasNextPage endCursor }
+            }
+          } } } }
+        } }
+      }`,
+      { id: pr.id, cursor },
+    );
+    const contexts = node.commits.nodes[0].commit.statusCheckRollup?.contexts;
+    checks.push(...(contexts?.nodes.filter((check) => check.isRequired) ?? []));
+    cursor = contexts?.pageInfo.hasNextPage ? contexts.pageInfo.endCursor : undefined;
+  } while (cursor);
+
+  if (
+    checks.some((check) =>
+      ['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE'].includes(
+        check.conclusion ?? check.state,
+      ),
+    )
+  )
+    return 'FAILURE';
+  return checks.length &&
+    checks.every((check) => ['SUCCESS', 'SKIPPED', 'NEUTRAL'].includes(check.conclusion ?? check.state))
+    ? 'SUCCESS'
+    : 'PENDING';
+};
 
 const decide = (item) => {
   const selected = item.members.filter((pr) => pr.state !== 'MERGED');
@@ -29,7 +68,7 @@ const decide = (item) => {
         // 必須レビューがない場合のreviewDecisionはnullなので、未承認と変更要求だけを除外する
         ['REVIEW_REQUIRED', 'CHANGES_REQUESTED'].includes(pr.reviewDecision) ||
         pr.mergeable === 'CONFLICTING' ||
-        ['FAILURE', 'ERROR'].includes(pr.commits.nodes[0].commit.statusCheckRollup?.state),
+        pr.checkState === 'FAILURE',
     ) ||
     item.branches.some((pr) => pr.state === 'OPEN' && pr.mergeable === 'CONFLICTING')
   )
@@ -39,11 +78,11 @@ const decide = (item) => {
   // 古いbaseのCIを待ってもスタックの履歴は揃わないためrebaseを先に行う
   if (item.stack) return item.needsRebase ? 'rebase' : 'wait';
   if (!selected.some((pr) => pr.mergeStateStatus === 'BEHIND')) return 'wait';
-  return selected.every((pr) => pr.commits.nodes[0].commit.statusCheckRollup?.state === 'SUCCESS') ? 'rebase' : 'skip';
+  return selected.every((pr) => pr.checkState === 'SUCCESS') ? 'rebase' : 'skip';
 };
 
 const readItem = async ({ graphql, rest, owner, repo }, pr) => {
-  if (!pr.stack) return { pr, members: [pr], branches: [pr] };
+  if (!pr.stack) return { pr, members: [{ ...pr, checkState: await readRequiredChecks(graphql, pr) }], branches: [pr] };
   const stack = await rest('GET', `repos/${owner}/${repo}/stacks/${pr.stack.number}`);
   const response = await graphql(
     `query Stack($ids: [ID!]!) { nodes(ids: $ids) { ... on PullRequest { ${fields} } } }`,
@@ -54,7 +93,12 @@ const readItem = async ({ graphql, rest, owner, repo }, pr) => {
   const item = {
     pr,
     stack: { ...pr.stack, baseRefName: stack.base.ref },
-    members: nodes.slice(0, target + 1),
+    members: await Promise.all(
+      nodes.slice(0, target + 1).map(async (member) => ({
+        ...member,
+        checkState: member.state === 'OPEN' ? await readRequiredChecks(graphql, member) : undefined,
+      })),
+    ),
     branches: nodes,
   };
   if (item.stack.baseRefName === 'develop') {
