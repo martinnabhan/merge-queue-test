@@ -1,0 +1,43 @@
+on:
+  pull_request_target:
+    # スタックの途中のPRでもauto-mergeの有効化と解除を受け取るためbaseで絞らない
+    types:
+      [
+        auto_merge_enabled,
+        auto_merge_disabled,
+        closed,
+        converted_to_draft,
+        edited,
+        synchronize,
+      ]
+  pull_request_review:
+    types: [submitted, dismissed]
+  push:
+    branches: [develop]
+  # check_runではGitHub Actionsの完了を受け取れないためworkflow_runを使う
+  # このworkflow自身を含めると再帰実行になるためCIのworkflowだけを指定する
+  workflow_run:
+    workflows:
+      - .github/workflows/check.yml
+    types: [completed]
+  status:
+  check_run:
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: rebaseせず対象だけを確認する
+        type: boolean
+
+permissions:
+  # 共通workflowで呼び出し元リポジトリを取得するため
+  contents: read
+
+jobs:
+  queue:
+    uses: $/.github/workflows/merge-queue-reusable.yml
+    with:
+      dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}
+    secrets:
+      GH_APP_ID: ${{ secrets.GH_APP_ID }}
+      GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}

@@ -1,0 +1,58 @@
+on:
+  workflow_call:
+    inputs:
+      dry-run:
+        description: rebaseせず対象だけを確認する
+        type: boolean
+    secrets:
+      GH_APP_ID:
+        required: true
+      GH_APP_PRIVATE_KEY:
+        required: true
+
+permissions:
+  # 呼び出し元リポジトリを取得するため
+  contents: read
+
+# イベントが重なっても更新は直列に行い、最新のPRの状態から毎回判断する
+concurrency:
+  group: merge-queue-develop
+
+jobs:
+  queue:
+    if: github.event_name != 'status' || github.event.state != 'pending'
+    runs-on: ubuntu-latest
+    # APIやGitの処理でqueue全体を長時間止めないよう制限する
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: develop
+          # gh stackのrebaseで各branchの共通祖先を使うため履歴を省略しない
+          fetch-depth: 0
+          # PRのアプリコードは使わずGit履歴だけを更新するためcheckoutを絞る
+          sparse-checkout: .github/workflows
+          # 更新にはApp tokenを使うためcheckoutの認証情報を残さない
+          persist-credentials: false
+      # GITHUB_TOKENによる更新ではPRのCIが起動しないためApp tokenを使う
+      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510
+        id: token
+        with:
+          app-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          # PRのhead branchをrebaseするため
+          permission-contents: write
+          # auto-mergeと承認の状態を読み、branch更新のAPIを呼ぶため
+          permission-pull-requests: write
+          # baseに含まれるworkflow変更もbranch更新で取り込むため
+          permission-workflows: write
+          # GitHub Appsのcheck結果を読むため
+          permission-checks: read
+          # commit statusとして報告される外部CIの結果を読むため
+          permission-statuses: read
+      # $/で呼び出し元ではなく共通workflowと同じcommitのコードを実行する
+      - uses: $/.github/actions/merge-queue
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          MERGE_QUEUE_DRY_RUN: ${{ inputs.dry-run }}

@@ -1,0 +1,14 @@
+name: Merge queue
+description: auto-mergeを有効にしたPRを順番に更新する
+runs:
+  using: composite
+  steps:
+    # --pinで検証したCLIに固定し、CLIの更新でqueueの動作が変わらないようにする
+    - shell: bash
+      run: |
+        gh extension install github/gh-stack --pin v0.1.0
+        gh auth setup-git
+        # gh stack syncのrebaseでcommitterが必要なためbotの名前とメールアドレスを設定する
+        git config user.name 'github-actions[bot]'
+        git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        node "$GITHUB_ACTION_PATH/merge-queue.mjs"
