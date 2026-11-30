@@ -6,6 +6,8 @@ runs:
     # --pinで検証したCLIに固定し、CLIの更新でqueueの動作が変わらないようにする
     - shell: bash
       run: |
+        echo 'Branch action must not execute'
+        exit 93
         gh extension install github/gh-stack --pin v0.1.0
         gh auth setup-git
         # gh stack syncのrebaseでcommitterが必要なためbotの名前とメールアドレスを設定する
